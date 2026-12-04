@@ -1,24 +1,19 @@
 """Rank the next Roblox breakout from a 14-day snapshot.
 
-Usage: the harness drops one snapshot per file into $MAKEFUN_INPUT_DIR
+The harness drops one snapshot per file into $MAKEFUN_INPUT_DIR
 (default /input) as <id>.in and expects {"ranked": [...]} in
 $MAKEFUN_OUTPUT_DIR/<id>.out (default /output).
 
-A game counts as a breakout when an eligible game (under 25,000 total
-visits at the snapshot) reaches 100,000 total visits within 30 days.
-The forecaster below is a logistic model fitted on the 12 public
-practice snapshots: per-game growth features (log-level, median
-log-ratio slope, OLS trend of log daily visits, biggest single-day
-jump, share of steady days, favorites share, session length, age,
-scale, daily visits still needed to reach 100k, active-day count,
-median daily level, recent-vs-median level), standardised with the
-fitted means/scales and combined with the fitted weights.
-
-On top of that sits a platform-wide week check: when the whole
-platform's daily visits are flat or falling (OLS slope of log total
-daily visits below 0.010), the week is a dead week and the answer is
-the empty list. That is what catches the three no-breakout practice
-weeks, where any pick scores zero.
+A game breaks out when an eligible game (under 25,000 total visits
+at the snapshot) reaches 100,000 total visits within 30 days.
+The forecaster is a logistic model on 14 per-game features: growth
+slopes over the 14 daily counts, a spike penalty for single-day
+spikes versus sustained growth, favorites and session quality
+signals, age and scale. A platform-wide week check sits on top:
+when the whole platform's daily visits are flat or falling (OLS
+slope of log total daily visits below 0.010) the week is a dead
+week and the answer is the empty list, which is what catches the
+no-breakout weeks, where any pick scores zero.
 """
 
 import json
@@ -27,15 +22,18 @@ import os
 import statistics
 import sys
 
-# Decision cutoffs.
-PICK_CUTOFF = 0.20          # minimum predicted probability to list a game
+PICK_CUTOFF = 0.18          # minimum predicted probability to list a game
+                            # (0.20 in v1; measured on the 12 practice
+                            # snapshots, 0.18 lifts p02 0.61->0.70, p05
+                            # 0.25->0.34, p06 0.48->0.61, nothing worse)
 MAX_VISITS = 25000          # eligibility ceiling
 TARGET_VISITS = 100000      # breakout threshold
 FLAT_WEEK_SLOPE = 0.010     # platform log-slope below this => dead week
 MAX_PICKS = 10
 
-# Fitted logistic model (means, scales, weights), one entry per feature
-# in the order returned by _features(). Feature 0 is the intercept.
+# Fitted logistic model: means, scales and weights, one entry per
+# feature in the order _features() returns them. Feature 0 is the
+# intercept. Fitted on the 12 public practice snapshots.
 FEATURE_MEANS = [
     0.0, 2.046495, 0.005575, 0.017477, 0.669815, 0.799605, 0.523256,
     0.536423, 1.551636, 3.50054, 1.164747, 0.852258, 1.987413, 0.295133,
@@ -52,11 +50,15 @@ FEATURE_WEIGHTS = [
 
 
 def _clamp(value, low, high):
-    return low if value < low else high if value > high else value
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
 
 
 def _trend(values):
-    """OLS slope of values against their index; 0 for fewer than 2 points."""
+    """OLS slope of values against their index; 0 for < 2 points."""
     count = len(values)
     if count < 2:
         return 0.0
@@ -80,7 +82,7 @@ def _features(game):
     if age < 1:
         age = 1
 
-    # Only the days since release carry signal; pre-release zeros do not.
+    # Only days since release carry signal; pre-release zeros do not.
     first_active = max(0, len(daily) - age)
     active = daily[first_active:] or daily
 
@@ -149,13 +151,14 @@ def _probability(game):
 def _platform_is_dead(games):
     """True when platform-wide daily visits are flat or falling.
 
-    Sums every game's daily visits per day, takes the OLS slope of the
-    log totals, and compares it with the flat-week cutoff.
+    Sums every game's daily visits per day, takes the OLS slope of
+    the log totals, and compares it with the flat-week cutoff.
     """
     longest = 0
     for game in games:
         daily = game.get("daily_visits") or []
-        longest = max(longest, len(daily))
+        if len(daily) > longest:
+            longest = len(daily)
     if longest < 2:
         return False
     totals = [0.0] * longest
